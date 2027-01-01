@@ -202,6 +202,39 @@ test('QA Extracted Service Worker Runtime: top-level listener registration, drag
     tabs.get(55).groupId = -1;
     await listeners.tabsUpdated[0](55, { groupId: -1 }, tabs.get(55));
     assert.deepEqual(detachedTabs, [55]);
+
+    // 4. Regression: navigating an attached tab INSIDE the DSH group to a blocked origin must immediately detach debugger!
+    detachedTabs.length = 0;
+    tabs.get(55).groupId = 10;
+    tabs.get(55).url = 'https://pay.bank.example/transfer';
+    await sendPopupMsg({
+      type: 'POPUP_UPDATE_CAPABILITIES',
+      capabilities: { blockedOriginPatterns: ['https://pay.bank.example/'] },
+    });
+    storageBacking.session.set('dshBridgeSession', {
+      connectionState: 'connected',
+      managedGroupId: 10,
+      attachedTabIds: [55],
+      offscreenState: 'ready',
+      recentTransfers: [],
+    });
+    await listeners.tabsUpdated[0](55, { url: 'https://pay.bank.example/transfer' }, tabs.get(55));
+    assert.deepEqual(detachedTabs, [55]);
+
+    // 5. Regression: watchdog alarm must reconnect when Offscreen Document died even if session state still says 'connected'
+    const beforeCreates = offscreenCreateCount;
+    const beforeConnects = offscreenMessages.filter((m) => m.type === 'OFFSCREEN_WS_CONNECT').length;
+    globalThis.chrome.runtime.getContexts = async () => [];
+    storageBacking.session.set('dshBridgeSession', {
+      connectionState: 'connected',
+      managedGroupId: 10,
+      attachedTabIds: [],
+      offscreenState: 'ready',
+      recentTransfers: [],
+    });
+    await listeners.onAlarm[0]({ name: 'dsh-bridge-watchdog' });
+    assert.equal(offscreenCreateCount, beforeCreates + 1);
+    assert.equal(offscreenMessages.filter((m) => m.type === 'OFFSCREEN_WS_CONNECT').length, beforeConnects + 1);
   } finally {
     globalThis.chrome = prevChrome;
     rmSync(tmp, { recursive: true, force: true });

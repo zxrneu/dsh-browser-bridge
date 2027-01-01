@@ -9,12 +9,22 @@ import { getSessionState, patchSessionState } from './storage.js';
 const CDP_VERSION = '1.3';
 
 export function createDebuggerDriver(chromeApi, tabManager) {
-  async function markAttached(tabId, attached) {
-    const session = await getSessionState(chromeApi.storage.session);
-    const set = new Set(session.attachedTabIds);
-    if (attached) set.add(tabId);
-    else set.delete(tabId);
-    await patchSessionState({ attachedTabIds: [...set] }, chromeApi.storage.session);
+  let stateQueue = Promise.resolve();
+
+  function enqueueStateOp(fn) {
+    const next = stateQueue.then(fn, fn);
+    stateQueue = next.catch(() => {});
+    return next;
+  }
+
+  function markAttached(tabId, attached) {
+    return enqueueStateOp(async () => {
+      const session = await getSessionState(chromeApi.storage.session);
+      const set = new Set(session.attachedTabIds);
+      if (attached) set.add(tabId);
+      else set.delete(tabId);
+      await patchSessionState({ attachedTabIds: [...set] }, chromeApi.storage.session);
+    });
   }
 
   async function isAttached(tabId) {
@@ -64,15 +74,17 @@ export function createDebuggerDriver(chromeApi, tabManager) {
   }
 
   async function detachAll() {
-    const session = await getSessionState(chromeApi.storage.session);
-    for (const tabId of session.attachedTabIds) {
-      try {
-        await chromeApi.debugger.detach({ tabId });
-      } catch {
-        // Best-effort cleanup.
+    await enqueueStateOp(async () => {
+      const session = await getSessionState(chromeApi.storage.session);
+      for (const tabId of session.attachedTabIds) {
+        try {
+          await chromeApi.debugger.detach({ tabId });
+        } catch {
+          // Best-effort cleanup.
+        }
       }
-    }
-    await patchSessionState({ attachedTabIds: [] }, chromeApi.storage.session);
+      await patchSessionState({ attachedTabIds: [] }, chromeApi.storage.session);
+    });
   }
 
   /**
@@ -81,7 +93,7 @@ export function createDebuggerDriver(chromeApi, tabManager) {
   async function sendCommand(tabId, method, params = {}, opts = {}) {
     const { capabilities } = await tabManager.assertTabAuthorized(tabId);
     if (!opts.internalTrustedHelper) {
-      const gate = checkCdpMethodAllowed(method, capabilities, { params });
+      const gate = checkCdpMethodAllowed(method, capabilities, { params, directExtensionCdp: true });
       if (!gate.allowed) {
         const err = new Error(gate.reason);
         err.code = gate.code;

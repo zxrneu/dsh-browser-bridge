@@ -11,6 +11,7 @@ import {
   createRpcRequest,
   createRpcResult,
   decodePairingCode,
+  isAllowedTabUrl,
   isValidBridgeTokenFormat,
   parseRpcFrame,
 } from '../shared/protocol.js';
@@ -29,37 +30,53 @@ const debuggerDriver = createDebuggerDriver(chrome, tabManager);
 const pendingRemoteCalls = new Map();
 let nextClientRpcId = 1;
 
-async function ensureOffscreenDocument() {
-  const session = await getSessionState(chrome.storage.session);
-  if (session.offscreenState === 'creating') return;
+// In-memory single-flight guard so concurrent callers await offscreen creation instead of racing
+// or getting permanently stuck if Chrome terminates the Service Worker mid-creation.
+let offscreenCreatePromise = null;
 
-  if (typeof chrome.runtime.getContexts === 'function') {
-    const existing = await chrome.runtime.getContexts({
-      contextTypes: ['OFFSCREEN_DOCUMENT'],
-      documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
-    });
-    if (existing.length > 0) {
-      await patchSessionState({ offscreenState: 'ready' });
-      return;
-    }
+async function hasOffscreenDocument() {
+  if (typeof chrome.runtime.getContexts !== 'function') return false;
+  const existing = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT'],
+    documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
+  });
+  return Array.isArray(existing) && existing.length > 0;
+}
+
+async function ensureOffscreenDocument() {
+  if (offscreenCreatePromise) {
+    return offscreenCreatePromise;
   }
 
-  await patchSessionState({ offscreenState: 'creating' });
-  try {
-    await chrome.offscreen.createDocument({
-      url: OFFSCREEN_URL,
-      reasons: ['WORKERS'],
-      justification: 'Maintain persistent WebSocket connection and streaming file transfers with DSH server.',
-    });
+  if (await hasOffscreenDocument()) {
     await patchSessionState({ offscreenState: 'ready' });
-  } catch (err) {
-    const msg = err?.message || String(err);
-    if (msg.includes('Only a single offscreen document')) {
+    return;
+  }
+
+  offscreenCreatePromise = (async () => {
+    await patchSessionState({ offscreenState: 'creating' });
+    try {
+      await chrome.offscreen.createDocument({
+        url: OFFSCREEN_URL,
+        reasons: ['WORKERS'],
+        justification: 'Maintain persistent WebSocket connection and streaming file transfers with DSH server.',
+      });
       await patchSessionState({ offscreenState: 'ready' });
-    } else {
-      await patchSessionState({ offscreenState: 'idle' });
-      throw err;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (msg.includes('Only a single offscreen document')) {
+        await patchSessionState({ offscreenState: 'ready' });
+      } else {
+        await patchSessionState({ offscreenState: 'idle' });
+        throw err;
+      }
     }
+  })();
+
+  try {
+    await offscreenCreatePromise;
+  } finally {
+    offscreenCreatePromise = null;
   }
 }
 
@@ -269,8 +286,14 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== WATCHDOG_ALARM) return;
-  const [config, session] = await Promise.all([getLocalConfig(), getSessionState()]);
-  if (config.desiredConnected && config.autoReconnect && session.connectionState === 'disconnected') {
+  const [config, session, offscreenAlive] = await Promise.all([
+    getLocalConfig(),
+    getSessionState(),
+    hasOffscreenDocument().catch(() => false),
+  ]);
+  if (!config.desiredConnected || !config.autoReconnect) return;
+  if (session.connectionState === 'auth_error') return;
+  if (session.connectionState === 'disconnected' || !offscreenAlive) {
     await connectBridge().catch(() => {});
   }
 });
@@ -278,6 +301,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 chrome.debugger.onEvent.addListener(async (source, method, params) => {
   const tabId = source?.tabId;
   if (typeof tabId !== 'number') return;
+
+  const session = await getSessionState();
+  if (!session.attachedTabIds.includes(tabId)) return;
 
   if (method === 'Fetch.requestPaused') {
     await fileTransfer.handleFetchPaused(tabId, params, notifyRemote, requestRemote).catch(() => {});
@@ -289,7 +315,6 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
       .catch(() => {});
   }
 
-  const session = await getSessionState();
   if (session.connectionState !== 'connected') return;
   await notifyRemote('cdp/event', {
     tabId,
@@ -310,10 +335,15 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  const session = await getSessionState();
-  const managedGroupId = await tabManager.findManagedGroupId();
-  // If user dragged an attached tab out of the DSH group, immediately detach debugger!
-  if (session.attachedTabIds.includes(tabId) && (managedGroupId === null || tab.groupId !== managedGroupId)) {
+  const [session, config, managedGroupId] = await Promise.all([
+    getSessionState(),
+    getLocalConfig(),
+    tabManager.findManagedGroupId(),
+  ]);
+  const tabUrl = (typeof tab?.url === 'string' && tab.url.trim()) || (typeof tab?.pendingUrl === 'string' && tab.pendingUrl.trim()) || '';
+  const urlAllowed = !tabUrl || isAllowedTabUrl(tabUrl, config.capabilities.blockedOriginPatterns).allowed;
+  // Immediately detach debugger if tab was dragged out of DSH group OR navigated to a disallowed/blocked URL!
+  if (session.attachedTabIds.includes(tabId) && (managedGroupId === null || tab.groupId !== managedGroupId || !urlAllowed)) {
     await debuggerDriver.detachTab(tabId);
   }
   if (session.connectionState === 'connected' && (changeInfo.url || changeInfo.title || changeInfo.groupId !== undefined)) {
@@ -452,6 +482,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             if (!el) return null;
             const val = el.getAttribute('data-dsh-browser-bridge-pair');
             const expires = Number(el.getAttribute('data-dsh-browser-bridge-expires') || '0');
+            el.removeAttribute('data-dsh-browser-bridge-pair');
+            el.removeAttribute('data-dsh-browser-bridge-expires');
             if (expires && Date.now() > expires) return { expired: true };
             return { pairCode: val };
           },

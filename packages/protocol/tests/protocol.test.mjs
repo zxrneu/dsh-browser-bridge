@@ -11,6 +11,8 @@ import {
   parseBridgeSubprotocols,
   isAllowedBridgeOrigin,
   isAllowedTabUrl,
+  isAllowedTransferUrl,
+  isExtensionOrigin,
   checkCdpMethodAllowed,
   sanitizeDownloadFilename,
   encodePairingCode,
@@ -139,4 +141,50 @@ test('deriveTransferBaseUrl maps ws endpoint to transfer prefix', () => {
     deriveTransferBaseUrl('ws://127.0.0.1:3080/_browser_bridge/ws'),
     'http://127.0.0.1:3080/_browser_bridge/transfer/',
   );
+});
+
+test('Regression: isOriginBlocked normalizes trailing slashes, default ports, and path prefixes', () => {
+  assert.equal(isAllowedTabUrl('https://bank.example.com/pay', ['https://bank.example.com/']).allowed, false);
+  assert.equal(isAllowedTabUrl('https://bank.example.com/pay', ['https://bank.example.com:443']).allowed, false);
+  assert.equal(isAllowedTabUrl('https://bank.example.com/admin', ['https://bank.example.com/admin']).allowed, false);
+  assert.equal(isAllowedTabUrl('https://bank.example.com/admin/users', ['https://bank.example.com/admin/']).allowed, false);
+  assert.equal(isAllowedTabUrl('https://bank.example.com/public', ['https://bank.example.com/admin']).allowed, true);
+  assert.equal(isAllowedTabUrl('https://bank.example.com/administrator', ['https://bank.example.com/admin']).allowed, true);
+});
+
+test('Regression: checkCdpMethodAllowed blocks DOM/script-injection eval bypasses, DOMStorage, debug reads, nav history, and direct extension DOM.setFileInputFiles', () => {
+  const defaultCaps = normalizeCapabilities({});
+  for (const m of ['Page.setDocumentContent', 'DOM.setOuterHTML', 'DOM.setAttributeValue', 'DOM.setAttributesAsText', 'Debugger.evaluateOnCallFrame', 'Fetch.fulfillRequest']) {
+    assert.equal(checkCdpMethodAllowed(m, defaultCaps).code, BridgeErrorCode.CAPABILITY_DISABLED, `${m} must require allowEval`);
+  }
+  for (const m of ['DOMStorage.getDOMStorageItems', 'DOMStorage.setDOMStorageItem', 'Network.setExtraHTTPHeaders']) {
+    assert.equal(checkCdpMethodAllowed(m, defaultCaps).code, BridgeErrorCode.CAPABILITY_DISABLED, `${m} must require allowCookies`);
+  }
+
+  const noDebugCaps = normalizeCapabilities({ allowDebugRead: false });
+  for (const m of ['Page.captureScreenshot', 'DOM.getOuterHTML', 'Accessibility.getFullAXTree', 'Network.getResponseBody']) {
+    assert.equal(checkCdpMethodAllowed(m, noDebugCaps).code, BridgeErrorCode.CAPABILITY_DISABLED, `${m} must require allowDebugRead`);
+  }
+
+  const noNavCaps = normalizeCapabilities({ allowNavigation: false });
+  assert.equal(checkCdpMethodAllowed('Page.navigateToHistoryEntry', noNavCaps).code, BridgeErrorCode.CAPABILITY_DISABLED);
+  assert.equal(checkCdpMethodAllowed('Page.reload', noNavCaps).code, BridgeErrorCode.CAPABILITY_DISABLED);
+
+  const allOn = normalizeCapabilities({ allowEval: true, allowCookies: true, allowFileTransfer: true, allowDebugRead: true, allowNavigation: true });
+  assert.equal(checkCdpMethodAllowed('DOM.setFileInputFiles', allOn).allowed, true);
+  assert.equal(checkCdpMethodAllowed('DOM.setFileInputFiles', allOn, { directExtensionCdp: true }).code, BridgeErrorCode.FORBIDDEN);
+});
+
+test('Regression: isAllowedTransferUrl and isExtensionOrigin enforce strict origin & path isolation', () => {
+  const wsUrl = 'wss://cloud.example.com/u/alice/_browser_bridge/ws';
+  assert.equal(isAllowedTransferUrl('https://cloud.example.com/u/alice/_browser_bridge/transfer/dl_123', wsUrl), true);
+  assert.equal(isAllowedTransferUrl('https://evil.example.com/u/alice/_browser_bridge/transfer/dl_123', wsUrl), false);
+  assert.equal(isAllowedTransferUrl('http://cloud.example.com/u/alice/_browser_bridge/transfer/dl_123', wsUrl), false);
+  assert.equal(isAllowedTransferUrl('https://cloud.example.com/u/bob/_browser_bridge/transfer/dl_123', wsUrl), false);
+  assert.equal(isAllowedTransferUrl('https://cloud.example.com/api/admin', wsUrl), false);
+  assert.equal(isAllowedTransferUrl('https://user:pass@cloud.example.com/u/alice/_browser_bridge/transfer/dl_123', wsUrl), false);
+
+  assert.equal(isExtensionOrigin('chrome-extension://abcdefghijklmnop'), true);
+  assert.equal(isExtensionOrigin('moz-extension://12345678-1234-1234'), true);
+  assert.equal(isExtensionOrigin('https://evil.example.com'), false);
 });

@@ -13,9 +13,11 @@
 import {
   BridgeErrorCode,
   DEFAULT_MAX_FILE_BYTES,
+  HARD_MAX_FILE_BYTES,
   WSS_CHUNK_BYTES,
   WSS_INLINE_MAX_BYTES,
   deriveTransferBaseUrl,
+  isAllowedTransferUrl,
   sanitizeDownloadFilename,
 } from '../shared/protocol.js';
 import { appendRecentTransfer, getLocalConfig } from './storage.js';
@@ -83,6 +85,15 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
   // Transient in-flight chunk buffers (cleared immediately once transfer finishes or fails).
   const incomingChunks = new Map();
 
+  function pruneStaleChunks() {
+    const now = Date.now();
+    for (const [id, st] of incomingChunks.entries()) {
+      if (now - st.createdAt > 5 * 60_000) {
+        incomingChunks.delete(id);
+      }
+    }
+  }
+
   function receiveChunk({ transferId, index, total, base64 }) {
     if (!transferId || typeof index !== 'number' || typeof total !== 'number' || typeof base64 !== 'string') {
       const err = new Error('invalid file chunk payload');
@@ -96,14 +107,23 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
     }
     let state = incomingChunks.get(transferId);
     if (!state) {
+      pruneStaleChunks();
       state = { total, parts: new Array(total), received: 0, totalBytes: 0, createdAt: Date.now() };
       incomingChunks.set(transferId, state);
     }
     const bytes = base64ToUint8Array(base64);
-    if (!state.parts[index]) {
-      state.received += 1;
-      state.totalBytes += bytes.length;
+    const prev = state.parts[index];
+    const nextTotalBytes = state.totalBytes - (prev ? prev.length : 0) + bytes.length;
+    if (nextTotalBytes > HARD_MAX_FILE_BYTES) {
+      incomingChunks.delete(transferId);
+      const err = new Error(`chunked transfer exceeds maximum size (${HARD_MAX_FILE_BYTES} bytes)`);
+      err.code = BridgeErrorCode.FILE_TOO_LARGE;
+      throw err;
     }
+    if (!prev) {
+      state.received += 1;
+    }
+    state.totalBytes = nextTotalBytes;
     state.parts[index] = bytes;
     return { transferId, received: state.received, total: state.total };
   }
@@ -125,6 +145,11 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       bytes = consumeInlineChunks(transfer.transferId);
     } else if (transfer?.kind === 'http-ticket') {
       const config = await getLocalConfig(chromeApi.storage.local);
+      if (!isAllowedTransferUrl(transfer.url, config.wsUrl)) {
+        const err = new Error('Refused to send bridge credentials to untrusted transfer URL');
+        err.code = BridgeErrorCode.FORBIDDEN;
+        throw err;
+      }
       const res = await sendToOffscreen({
         type: 'OFFSCREEN_FETCH_TRANSFER',
         url: transfer.url,
@@ -164,7 +189,17 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
    * Inject a file from remote /workspace into a webpage input[type=file], Dropzone, or paste target.
    */
   async function uploadToElement(params) {
-    const { tabId, selector, backendNodeId, mode = 'auto', filename, mimeType = 'application/octet-stream', sha256, transfer } = params ?? {};
+    const {
+      tabId,
+      selector,
+      backendNodeId,
+      mode = 'auto',
+      filename,
+      mimeType = 'application/octet-stream',
+      sha256,
+      transfer,
+      files,
+    } = params ?? {};
     const { capabilities } = await tabManager.assertTabAuthorized(tabId);
     if (!capabilities.allowFileTransfer) {
       const err = new Error('file transfer is disabled in extension settings');
@@ -177,8 +212,25 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       return downloadFallback({ filename: safeName, transfer });
     }
 
-    const bytes = await resolveBytes(transfer, sha256);
-    const base64 = uint8ArrayToBase64(bytes);
+    const fileSpecs =
+      mode === 'clear'
+        ? []
+        : Array.isArray(files) && files.length > 0
+          ? files
+          : [{ filename: safeName, mimeType, sha256, transfer }];
+
+    const resolvedFiles = [];
+    let totalBytes = 0;
+    for (const spec of fileSpecs) {
+      const bytes = await resolveBytes(spec.transfer, spec.sha256);
+      totalBytes += bytes.length;
+      resolvedFiles.push({
+        base64: uint8ArrayToBase64(bytes),
+        name: sanitizeDownloadFilename(spec.filename),
+        mime: spec.mimeType || 'application/octet-stream',
+        size: bytes.length,
+      });
+    }
 
     // Resolve target node via CDP (internalTrustedHelper bypasses arbitrary eval toggle cleanly).
     let objectId = null;
@@ -215,15 +267,26 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       throw err;
     }
 
-    const fn = `function(b64, name, mime, injectMode) {
-      const bin = atob(b64);
-      const arr = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-      const file = new File([arr], name, { type: mime, lastModified: Date.now() });
+    const fn = `function(items, injectMode) {
       const dt = new DataTransfer();
-      dt.items.add(file);
+      for (const item of items) {
+        const bin = atob(item.base64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        const file = new File([arr], item.name, { type: item.mime, lastModified: Date.now() });
+        dt.items.add(file);
+      }
 
       const isFileInput = this instanceof HTMLInputElement && this.type === 'file';
+      if (injectMode === 'clear') {
+        const input = isFileInput ? this : this.querySelector('input[type="file"]');
+        if (!input) return { ok: false, reason: 'no file input element found' };
+        input.files = dt.files;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, mode: 'clear', count: 0 };
+      }
+
       const chosen = injectMode === 'auto' ? (isFileInput ? 'input' : 'drop') : injectMode;
 
       if (chosen === 'input') {
@@ -240,14 +303,14 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       if (chosen === 'paste') {
         const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
         this.dispatchEvent(ev);
-        return { ok: true, mode: 'paste', count: 1 };
+        return { ok: true, mode: 'paste', count: items.length };
       }
 
       for (const type of ['dragenter', 'dragover', 'drop']) {
         const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
         this.dispatchEvent(ev);
       }
-      return { ok: true, mode: 'drop', count: 1 };
+      return { ok: true, mode: 'drop', count: items.length };
     }`;
 
     const evalRes = await debuggerDriver.sendCommand(
@@ -256,7 +319,7 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       {
         objectId,
         functionDeclaration: fn,
-        arguments: [{ value: base64 }, { value: safeName }, { value: mimeType }, { value: mode }],
+        arguments: [{ value: resolvedFiles }, { value: mode }],
         returnByValue: true,
       },
       { internalTrustedHelper: true },
@@ -269,16 +332,25 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       throw err;
     }
 
-    await appendRecentTransfer(
-      { direction: 'upload', filename: safeName, size: bytes.length, mode: value.mode, tabId },
-      chromeApi.storage.session,
-    );
+    if (mode !== 'clear') {
+      await appendRecentTransfer(
+        {
+          direction: 'upload',
+          filename: resolvedFiles.length === 1 ? resolvedFiles[0].name : `${resolvedFiles[0].name} (+${resolvedFiles.length - 1})`,
+          size: totalBytes,
+          mode: value.mode,
+          tabId,
+        },
+        chromeApi.storage.session,
+      );
+    }
 
     return {
       ok: true,
       tabId,
-      filename: safeName,
-      size: bytes.length,
+      filename: resolvedFiles[0]?.name ?? '',
+      count: resolvedFiles.length,
+      size: totalBytes,
       injectedMode: value.mode,
     };
   }
@@ -296,6 +368,11 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
     if (transfer?.kind !== 'http-ticket' || typeof transfer.url !== 'string' || typeof transfer.ticket !== 'string') {
       const err = new Error('downloadFallback requires an http-ticket transfer');
       err.code = BridgeErrorCode.INVALID_PARAMS;
+      throw err;
+    }
+    if (!isAllowedTransferUrl(transfer.url, config.wsUrl)) {
+      const err = new Error('Refused to send bridge credentials to untrusted download URL');
+      err.code = BridgeErrorCode.FORBIDDEN;
       throw err;
     }
     const safeName = sanitizeDownloadFilename(filename);
@@ -354,6 +431,7 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
     const mimeHeader = responseHeaders.find((h) => String(h.name).toLowerCase() === 'content-type');
     const isAttachment = dispHeader && /attachment/i.test(String(dispHeader.value));
 
+    let captured = null;
     try {
       if (isAttachment) {
         const config = await getLocalConfig(chromeApi.storage.local);
@@ -368,17 +446,11 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
             const bytes = bodyRes.base64Encoded
               ? base64ToUint8Array(bodyRes.body)
               : new TextEncoder().encode(bodyRes.body);
-            const filename = parseFilenameFromDisposition(dispHeader?.value, request?.url);
-            const mimeType = mimeHeader ? String(mimeHeader.value).split(';')[0].trim() : 'application/octet-stream';
-            await shipCapturedBytesToRemote({
-              tabId,
-              filename,
-              mimeType,
+            captured = {
+              filename: parseFilenameFromDisposition(dispHeader?.value, request?.url),
+              mimeType: mimeHeader ? String(mimeHeader.value).split(';')[0].trim() : 'application/octet-stream',
               bytes,
-              sourceKind: 'http',
-              notifyRemote,
-              requestRemote,
-            });
+            };
           }
         }
       }
@@ -386,6 +458,18 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       await debuggerDriver
         .sendCommand(tabId, 'Fetch.continueResponse', { requestId }, { internalTrustedHelper: true })
         .catch(() => {});
+    }
+
+    if (captured) {
+      await shipCapturedBytesToRemote({
+        tabId,
+        filename: captured.filename,
+        mimeType: captured.mimeType,
+        bytes: captured.bytes,
+        sourceKind: 'http',
+        notifyRemote,
+        requestRemote,
+      });
     }
   }
 
@@ -460,6 +544,11 @@ export function createExtensionFileTransfer({ chromeApi = chrome, tabManager, de
       });
       const baseUrl = deriveTransferBaseUrl(config.wsUrl);
       const putUrl = ticketRes.url || (baseUrl + encodeURIComponent(ticketRes.transferId));
+      if (!isAllowedTransferUrl(putUrl, config.wsUrl)) {
+        const err = new Error('Refused to send bridge credentials to untrusted upload URL');
+        err.code = BridgeErrorCode.FORBIDDEN;
+        throw err;
+      }
       const putRes = await sendToOffscreen({
         type: 'OFFSCREEN_PUT_TRANSFER',
         url: putUrl,

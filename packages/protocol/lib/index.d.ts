@@ -75,6 +75,7 @@ export declare function parseBridgeSubprotocols(headerValue: string | string[] |
   token: string | null;
   duplicateAuth: boolean;
 };
+export declare function isExtensionOrigin(originHeader: string | undefined): boolean;
 export declare function isAllowedBridgeOrigin(
   originHeader: string | undefined,
   expectedHost: string | undefined,
@@ -87,11 +88,12 @@ export declare function isAllowedTabUrl(
 ): { allowed: true; url: URL } | { allowed: false; reason: string };
 export declare function isCdpMethodEval(method: string): boolean;
 export declare function isCdpMethodCookie(method: string): boolean;
+export declare function isCdpMethodDebugRead(method: string): boolean;
 export declare function isCdpMethodAlwaysBlocked(method: string): boolean;
 export declare function checkCdpMethodAllowed(
   method: string,
   capabilities: ExtensionCapabilities,
-  opts?: { params?: Record<string, unknown> },
+  opts?: { params?: Record<string, unknown>; directExtensionCdp?: boolean },
 ): { allowed: true } | { allowed: false; code: BridgeErrorCodeValue; reason: string };
 export declare function sanitizeDownloadFilename(rawName: string | undefined): string;
 export declare function encodePairingCode(payload: PairingPayload): string;
@@ -109,3 +111,9 @@ export declare function parseRpcFrame(text: string):
   | { kind: 'error'; id: string; error: { code: string; message: string; data?: unknown } }
   | null;
 export declare function deriveTransferBaseUrl(wsUrl: string, wsPathSuffix?: string, transferSuffix?: string): string;
+export declare function isAllowedTransferUrl(
+  transferUrl: string | undefined,
+  wsUrl: string | undefined,
+  wsPathSuffix?: string,
+  transferSuffix?: string,
+): boolean;

@@ -100,7 +100,16 @@ export function createOffscreenTransport({
         sendToServiceWorker({ type: 'OFFSCREEN_WS_STATUS', state: 'disconnected', error: '' }).catch(() => {});
         return;
       }
-      // 4001 = replaced by newer connection or token rotated; 1008 = policy/auth error.
+      // 4001 = replaced by newer connection: stop reconnecting to prevent a ping-pong takeover loop.
+      if (event.code === 4001) {
+        sendToServiceWorker({
+          type: 'OFFSCREEN_WS_STATUS',
+          state: 'disconnected',
+          error: event.reason || 'Disconnected: replaced by another browser bridge connection.',
+        }).catch(() => {});
+        return;
+      }
+      // 1008 = policy/auth error; 4003 = token rotated or revoked.
       if (event.code === 1008 || event.code === 4003) {
         sendToServiceWorker({
           type: 'OFFSCREEN_WS_STATUS',
