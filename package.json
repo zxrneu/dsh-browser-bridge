@@ -1,0 +1,80 @@
+{
+  "name": "dsh-browser-bridge",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness (DSH) plugin bridging authorized tabs in your real local Chrome browser over WebSocket with native browser tools and Playwright/Chrome DevTools CDP relay modes",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zxrneu/dsh-browser-bridge.git"
+  },
+  "homepage": "https://github.com/zxrneu/dsh-browser-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/zxrneu/dsh-browser-bridge/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "browser-bridge",
+    "chrome-extension",
+    "cdp",
+    "playwright-mcp",
+    "browser-automation"
+  ],
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./lib/client.js",
+    "./protocol": {
+      "types": "./lib/protocol.d.ts",
+      "default": "./lib/protocol.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  },
+  "files": [
+    "assets",
+    "lib",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-shared.mjs",
+    "check:sync": "node scripts/sync-shared.mjs --check",
+    "pack:extension": "node scripts/pack-extension.mjs",
+    "check:zip": "node scripts/pack-extension.mjs --check",
+    "test:protocol": "node --test packages/protocol/tests/*.test.mjs",
+    "test:extension": "node --test extension/tests/*.test.mjs",
+    "test:plugin": "node --test tests/*.test.mjs",
+    "test": "node --test packages/protocol/tests/*.test.mjs extension/tests/*.test.mjs tests/*.test.mjs",
+    "check": "node scripts/sync-shared.mjs --check && node scripts/pack-extension.mjs --check && node --test packages/protocol/tests/*.test.mjs extension/tests/*.test.mjs tests/*.test.mjs"
+  }
+}

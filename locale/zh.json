@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "浏览器桥接 (Browser Bridge)",
+    "description": "将本机真实 Chrome 浏览器中的已授权标签页安全桥接到 DSH（保留登录态、Cookie 与内网访问），支持 Native 原生工具与 CDP Relay / Playwright MCP 双模式。"
+  }
+}

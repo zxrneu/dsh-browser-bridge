@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Browser Bridge",
+    "description": "Connect authorized tabs in your real local Chrome browser (keeping login sessions, cookies, and intranet access) to DSH over WebSocket with native tools and CDP Relay / Playwright MCP modes."
+  }
+}
