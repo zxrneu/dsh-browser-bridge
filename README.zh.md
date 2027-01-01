@@ -1,23 +1,73 @@
 # DSH Browser Bridge (`dsh-browser-bridge`)
 
+[![CI](https://github.com/zxrneu/dsh-browser-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/zxrneu/dsh-browser-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](./package.json)
+[![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3%20(116%2B)-4285F4.svg)](./extension/manifest.json)
+
 [English](README.md) | 中文
 
-将你**本机真实 Chrome 浏览器**中已授权的标签页（完整保留现有登录态、Cookie 与公司内网访问权限）通过出站 WebSocket（`ws://` / `wss://`）安全桥接到 **DeepSeek Harness (DSH)**。**零运行时依赖、零构建步骤**，开箱即用。
+将你**本机真实 Chrome 浏览器**中已授权的标签页（完整保留现有登录态、Cookie、企业 SSO 与公司内网访问权限）通过出站 WebSocket（`ws://` / `wss://`）安全桥接到**本地或远端/云容器部署的 DeepSeek Harness (DSH)**。**零运行时依赖、零构建步骤**，开箱即用。
 
-同时支持 **本地单机 `dsh --profile web` / Desktop** 以及 **远端 / 云端 DSH 部署**（包括 HTTPS 反向代理与多租户子路径网关）。
+---
+
+## 为什么选择 DSH Browser Bridge？
+
+绝大多数浏览器 MCP 桥接方案只支持 `localhost` 本机直连，或者新启一个空白无头浏览器（丢失登录态、过不了验证码、进不去内网）。`dsh-browser-bridge` 从设计之初就面向**本地单机 + 远端/云端容器**双场景，并提供细粒度安全隔离：
+
+| 核心能力 | `dsh-browser-bridge` | Playwright MCP (`--extension`) | Browser MCP | `mcp-chrome` | Chrome DevTools MCP |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 复用本机真实 Chrome 登录态与公司内网 | ✅ | ✅ | ✅ | ✅ | 部分（需调试端口） |
+| **远端 / 云容器部署（出站 `wss://` 穿透反代）** | ✅ | ❌（仅本机） | ❌（仅本机） | ❌（Native Messaging） | ❌（仅本机） |
+| **专属标签组强隔离 + 拖出/黑名单秒断** | ✅（蓝色 `DSH` 组） | ✅ | 部分 | ❌ | ❌ |
+| **双层护栏（扩展端硬开关 + 宿主审批 fail-closed）** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **跨网络工作区 ↔ 网页双向文件互通** | ✅（最高 100 MiB） | ❌ | ❌ | ❌ | ❌ |
+| **零外部依赖 & 零构建步骤** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 原生工具 + Playwright / DevTools CDP 热切换 | ✅ | 仅 Playwright | 仅原生 | 仅原生 | 仅 DevTools |
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+  subgraph Local["本机真实 Chrome（MV3 扩展）"]
+    Tabs["已授权标签页<br/>（仅蓝色 DSH 标签组内）"]
+    GuardExt["扩展端硬拦截<br/>• eval / cookies / 文件传输默认关闭<br/>• 拖出标签组或命中黑名单立即 detach"]
+    Offscreen["Offscreen Document<br/>出站 WS 保活 + HTTPS 文件传输"]
+    Tabs <-->|chrome.debugger CDP| GuardExt <--> Offscreen
+  end
+
+  subgraph Host["DeepSeek Harness（本地单机或远端云容器）"]
+    WS["零依赖 RFC 6455 WS 服务<br/>Token 鉴权 + Origin / CORS 校验"]
+    GuardHost["宿主双层护栏引擎<br/>高危操作 fail-closed 审批卡片"]
+    Native["Mode 1：原生工具（默认）<br/>19 个内置 Cordis 浏览器工具"]
+    Relay["Mode 2：虚拟 CDP Relay<br/>127.0.0.1 → Playwright / DevTools MCP"]
+    FT["双向文件传输管理器<br/>realpath 沙箱 + 60s 一次性票据"]
+    WS <--> GuardHost
+    GuardHost <--> Native
+    GuardHost <--> Relay
+    WS <--> FT
+  end
+
+  Offscreen <==>|"出站 ws:// / wss://<br/>（兼容 HTTPS 反代与多租户子路径）"| WS
+```
+
+---
 
 ## 核心特性
 
-- **零构建、零外部依赖**：纯 Node ESM Host 插件 + 经典 Web 客户端模块 + 预打包好的 Chrome MV3 扩展（`assets/dsh-browser-bridge-extension.zip`），安装时无需执行任何 build 脚本。
+- **零构建、零外部依赖**：纯 Node 20+ ESM Host 插件（内置标准 RFC 6455 WebSocket 服务端）+ 经典 Web 客户端模块 + 确定性预打包的 Chrome MV3 扩展（`assets/dsh-browser-bridge-extension.zip`），安装时无需执行任何 build 脚本。
 - **双模式热切换**：
-  - **Mode 1（`native`，默认）**：16 个原生 Cordis 浏览器工具（`browser_tabs`、`browser_open_tab`、`browser_close_tab`、`browser_navigate`、带 `@eN` 编号与密码脱敏的 `browser_snapshot`、`browser_click`、`browser_type`、`browser_press_key`、`browser_hover`、`browser_scroll`、`browser_wait_for`、`browser_screenshot`、`browser_console_logs`、`browser_network_requests`、`browser_dom_inspect`、`browser_upload_file`、`browser_downloads`，以及受控的 `browser_evaluate` / `browser_cookies`）。
-  - **Mode 2（`cdp-relay`）**：本地回环虚拟 Browser 级 CDP 服务（`127.0.0.1:<port>`），可挂载 `@playwright/mcp` 或 `chrome-devtools-mcp`，并自动透明桥接跨网络的 `DOM.setFileInputFiles` 文件上传。
-- **蓝色 `DSH` 标签组强隔离**：Agent 仅能看到和操作你手动加入蓝色 **`DSH`** 标签组的页面；将标签页拖出该组会立即断开 debugger。
+  - **Mode 1（`native`，默认）**：**19 个原生 Cordis 浏览器工具**（`browser_tabs`、`browser_open_tab`、`browser_close_tab`、`browser_navigate`、带 `@eN` 编号与密码脱敏的 `browser_snapshot`、`browser_click`、`browser_type`、`browser_press_key`、`browser_hover`、`browser_scroll`、`browser_wait_for`、`browser_screenshot`、`browser_console_logs`、`browser_network_requests`、`browser_dom_inspect`、`browser_upload_file`、`browser_downloads`，以及受控的 `browser_evaluate` / `browser_cookies`）。
+  - **Mode 2（`cdp-relay`）**：本地回环虚拟 Browser 级 CDP 服务（`127.0.0.1:<port>`），可按需挂载 `@playwright/mcp` 或 `chrome-devtools-mcp`，并透明桥接跨网络的 `DOM.setFileInputFiles` 文件上传（严禁透传读取本机任意路径）。
+- **蓝色 `DSH` 标签组强隔离**：Agent 仅能看到和操作你手动加入蓝色 **`DSH`** 标签组的页面；将标签页拖出该组或跳转到黑名单域名会立即断开 debugger。
 - **双层安全护栏**：
   - **扩展端硬开关**：`allowEval`、`allowCookies`、`allowFileTransfer` 默认全部关闭，支持配置 `blockedOriginPatterns` 黑名单，且永久禁止访问 `chrome://`、`file://`、`javascript:`、`data:` 等特权协议。
-  - **DSH 审批卡片**：敏感操作、文件上传、JS 执行、Cookie 读取均触发 `ctx.approval.request()`（审批通道不可用时默认 fail-closed 拒绝）。
+  - **DSH 审批卡片**：敏感操作、文件上传、JS 执行、Cookie 读取均触发 `ctx.approval.request()`（`native` 与 `cdp-relay` 双模式下审批通道不可用时均严格 fail-closed 拒绝）。
 - **双向安全文件传输**：
-  - 工作区 → 本地网页（支持 `<input type="file">`、拖拽 Dropzone、粘贴与 `chrome.downloads` 兜底），严格校验 `realpath` 工作区边界并屏蔽 `.env` / `.ssh` 等敏感凭证文件。
+  - 工作区 → 本地网页（支持 `<input type="file">`、拖拽 Dropzone、粘贴与 `chrome.downloads` 兜底），严格校验 `realpath` 工作区边界并屏蔽 `.env*` / `.ssh` / `.aws` / `*.pem` / `*.key` 等敏感凭证文件。
   - 本地网页 HTTP / `blob:` 下载捕获 → `<workspace>/downloads/`（≤4 MiB 走 WSS 分片，4–100 MiB 走 60 秒一次性 HTTPS 流式传输票据）。
 - **内置 DSH Web 控制面板**：直接集成在 DSH **插件（Plugins）** 页面中，支持一键下载 Chrome 扩展压缩包、60 秒一键配对、模式切换、查看/移除托管标签页以及 Token 轮换/吊销。
 
@@ -132,7 +182,7 @@ npm run sync
 # 修改 extension/ 后重新打包内置扩展压缩包
 npm run pack:extension
 
-# 运行全量检查（协议一致性 + ZIP 一致性 + 全部单测与对抗测试）
+# 运行全量检查（协议一致性 + ZIP 一致性 + 全部单测与安全回归测试）
 npm run check
 ```
 
