@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   WS_SUBPROTOCOL,
   WS_AUTH_SUBPROTOCOL_PREFIX,
+  EXTENSION_COMPAT_VERSION,
   BridgeErrorCode,
   DEFAULT_EXTENSION_CAPABILITIES,
   normalizeCapabilities,
+  compareSemver,
+  normalizeAuditEntry,
   isValidBridgeTokenFormat,
   isValidTicketId,
   parseBridgeSubprotocols,
@@ -188,3 +191,32 @@ test('Regression: isAllowedTransferUrl and isExtensionOrigin enforce strict orig
   assert.equal(isExtensionOrigin('moz-extension://12345678-1234-1234'), true);
   assert.equal(isExtensionOrigin('https://evil.example.com'), false);
 });
+
+test('v0.2.0 protocol: BRIDGE_PAUSED/DIALOG_OPEN, compareSemver, normalizeAuditEntry, and Page.printToPDF / Page.handleJavaScriptDialog gates', () => {
+  assert.equal(BridgeErrorCode.BRIDGE_PAUSED, 'BRIDGE_PAUSED');
+  assert.equal(BridgeErrorCode.DIALOG_OPEN, 'DIALOG_OPEN');
+  assert.equal(EXTENSION_COMPAT_VERSION, '0.2.0');
+
+  assert.equal(compareSemver('0.1.0', '0.2.0'), -1);
+  assert.equal(compareSemver('0.2.0', '0.2.0'), 0);
+  assert.equal(compareSemver('1.0.0', '0.2.0'), 1);
+  assert.equal(compareSemver(null, '0.2.0'), -1);
+
+  const audit = normalizeAuditEntry({
+    source: 'invalid-source',
+    action: 'browser_click',
+    summary: 'x'.repeat(500),
+    ok: false,
+    errorCode: BridgeErrorCode.BRIDGE_PAUSED,
+  });
+  assert.equal(audit.source, 'native');
+  assert.equal(audit.ok, false);
+  assert.equal(audit.summary.length, 220);
+  assert.equal(audit.errorCode, 'BRIDGE_PAUSED');
+
+  const noDebug = normalizeCapabilities({ allowDebugRead: false });
+  assert.equal(checkCdpMethodAllowed('Page.printToPDF', noDebug).code, BridgeErrorCode.CAPABILITY_DISABLED);
+  const noInteract = normalizeCapabilities({ allowInteraction: false });
+  assert.equal(checkCdpMethodAllowed('Page.handleJavaScriptDialog', noInteract).code, BridgeErrorCode.CAPABILITY_DISABLED);
+});
+

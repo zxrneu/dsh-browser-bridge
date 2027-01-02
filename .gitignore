@@ -3,3 +3,5 @@ node_modules/
 *.log
 *.tgz
 coverage/
+assets/dsh-browser-bridge-store.zip
+

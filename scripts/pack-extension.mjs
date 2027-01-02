@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const extDir = resolve(root, 'extension');
 const outZip = resolve(root, 'assets/dsh-browser-bridge-extension.zip');
+const outStoreZip = resolve(root, 'assets/dsh-browser-bridge-store.zip');
 
 const EXCLUDED_TOP_DIRS = new Set(['tests', 'scripts', 'node_modules']);
 const ZIP_ROOT_PREFIX = 'dsh-browser-bridge-extension/';
@@ -37,7 +38,7 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function collectFiles(dir, base = dir, acc = []) {
+export function collectExtensionFiles(dir = extDir, base = dir, acc = []) {
   const entries = readdirSync(dir).sort();
   for (const name of entries) {
     if (name.startsWith('.')) continue;
@@ -47,7 +48,7 @@ function collectFiles(dir, base = dir, acc = []) {
     if (EXCLUDED_TOP_DIRS.has(top)) continue;
     const st = statSync(full);
     if (st.isDirectory()) {
-      collectFiles(full, base, acc);
+      collectExtensionFiles(full, base, acc);
     } else if (st.isFile()) {
       acc.push({ rel, data: readFileSync(full) });
     }
@@ -55,7 +56,7 @@ function collectFiles(dir, base = dir, acc = []) {
   return acc;
 }
 
-export function buildZipBuffer(files) {
+export function buildZipBuffer(files, { rootPrefix = ZIP_ROOT_PREFIX } = {}) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -65,7 +66,7 @@ export function buildZipBuffer(files) {
   const dosDate = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
   for (const { rel, data } of files) {
-    const nameBuf = Buffer.from(ZIP_ROOT_PREFIX + rel, 'utf8');
+    const nameBuf = Buffer.from(rootPrefix + rel, 'utf8');
     const crc = crc32(data);
     const deflated = deflateRawSync(data, { level: 9 });
     const useDeflate = deflated.length < data.length;
@@ -129,23 +130,26 @@ export function buildZipBuffer(files) {
 const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const checkOnly = process.argv.includes('--check');
-  const files = collectFiles(extDir);
-  const zipBuf = buildZipBuffer(files);
+  const storeMode = process.argv.includes('--store');
+  const targetZip = storeMode ? outStoreZip : outZip;
+  const rootPrefix = storeMode ? '' : ZIP_ROOT_PREFIX;
+  const files = collectExtensionFiles(extDir);
+  const zipBuf = buildZipBuffer(files, { rootPrefix });
   if (checkOnly) {
     let existing = null;
     try {
-      existing = readFileSync(outZip);
+      existing = readFileSync(targetZip);
     } catch {
       existing = null;
     }
     if (!existing || !existing.equals(zipBuf)) {
-      console.error(`extension zip drift detected: run "npm run pack:extension" to update ${outZip}`);
+      console.error(`extension zip drift detected: run "npm run ${storeMode ? 'pack:store' : 'pack:extension'}" to update ${targetZip}`);
       process.exit(1);
     }
     console.log(`extension zip up to date (${files.length} files, ${zipBuf.length} bytes)`);
   } else {
-    mkdirSync(dirname(outZip), { recursive: true });
-    writeFileSync(outZip, zipBuf);
-    console.log(`packed ${outZip} (${files.length} files, ${zipBuf.length} bytes)`);
+    mkdirSync(dirname(targetZip), { recursive: true });
+    writeFileSync(targetZip, zipBuf);
+    console.log(`packed ${targetZip} (${files.length} files, ${zipBuf.length} bytes${storeMode ? ', store-root' : ''})`);
   }
 }

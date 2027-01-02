@@ -5,6 +5,7 @@
  */
 
 export const PROTOCOL_VERSION = '1';
+export const EXTENSION_COMPAT_VERSION = '0.2.0';
 export const WS_SUBPROTOCOL = 'dsh-browser-bridge.v1';
 export const WS_AUTH_SUBPROTOCOL_PREFIX = 'dsh-bridge-auth.';
 export const TOKEN_PREFIX = 'dshbb_v1_';
@@ -30,6 +31,8 @@ export const BridgeErrorCode = Object.freeze({
   TAB_NOT_AUTHORIZED: 'TAB_NOT_AUTHORIZED',
   TAB_NOT_FOUND: 'TAB_NOT_FOUND',
   CAPABILITY_DISABLED: 'CAPABILITY_DISABLED',
+  BRIDGE_PAUSED: 'BRIDGE_PAUSED',
+  DIALOG_OPEN: 'DIALOG_OPEN',
   APPROVAL_DENIED: 'APPROVAL_DENIED',
   APPROVAL_UNAVAILABLE: 'APPROVAL_UNAVAILABLE',
   EXTENSION_DISCONNECTED: 'EXTENSION_DISCONNECTED',
@@ -80,6 +83,64 @@ export function normalizeCapabilities(raw) {
     allowFileTransfer: typeof src.allowFileTransfer === 'boolean' ? src.allowFileTransfer : DEFAULT_EXTENSION_CAPABILITIES.allowFileTransfer,
     blockedOriginPatterns: patterns,
   };
+}
+
+/**
+ * Compare two dotted numeric semver strings (e.g. "0.1.0" vs "0.2.0").
+ * Returns -1 if a < b, 0 if equal, 1 if a > b. Invalid/missing versions sort as 0.0.0.
+ * @param {string | null | undefined} a
+ * @param {string | null | undefined} b
+ */
+export function compareSemver(a, b) {
+  const parse = (v) => {
+    if (typeof v !== 'string') return [0, 0, 0];
+    const core = v.trim().replace(/^v/i, '').split('-')[0];
+    const parts = core.split('.').map((n) => {
+      const parsed = Number.parseInt(n, 10);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    });
+    return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] < pb[i]) return -1;
+    if (pa[i] > pb[i]) return 1;
+  }
+  return 0;
+}
+
+const VALID_AUDIT_SOURCES = new Set(['native', 'cdp-relay', 'extension', 'admin']);
+
+/**
+ * Normalize an audit log entry with strict length caps so UIs never render unbounded or sensitive payloads.
+ * @param {unknown} raw
+ */
+export function normalizeAuditEntry(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const source = VALID_AUDIT_SOURCES.has(src.source) ? src.source : 'native';
+  const entry = {
+    id:
+      typeof src.id === 'string' && src.id.trim().length > 0
+        ? src.id.trim().slice(0, 64)
+        : `aud_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    ts: typeof src.ts === 'number' && Number.isFinite(src.ts) ? src.ts : Date.now(),
+    source,
+    action: typeof src.action === 'string' ? src.action.trim().slice(0, 80) : 'unknown',
+    target: typeof src.target === 'string' ? src.target.trim().slice(0, 160) : '',
+    ok: src.ok !== false,
+    summary: typeof src.summary === 'string' ? src.summary.trim().slice(0, 220) : '',
+  };
+  if (typeof src.tabId === 'number' && Number.isInteger(src.tabId)) {
+    entry.tabId = src.tabId;
+  }
+  if (typeof src.durationMs === 'number' && Number.isFinite(src.durationMs) && src.durationMs >= 0) {
+    entry.durationMs = Math.round(src.durationMs);
+  }
+  if (typeof src.errorCode === 'string' && src.errorCode.trim().length > 0) {
+    entry.errorCode = src.errorCode.trim().slice(0, 64);
+  }
+  return entry;
 }
 
 /** Validate pairing token syntax without checking cryptographic equality. */
@@ -267,6 +328,7 @@ const COOKIE_CDP_METHODS = new Set([
 
 const DEBUG_READ_CDP_METHODS = new Set([
   'Page.captureScreenshot',
+  'Page.printToPDF',
   'DOM.getOuterHTML',
   'Accessibility.getFullAXTree',
   'Accessibility.getPartialAXTree',
@@ -348,7 +410,7 @@ export function checkCdpMethodAllowed(method, capabilities, opts = {}) {
   if ((method === 'Page.navigateToHistoryEntry' || method === 'Page.reload') && !capabilities.allowNavigation) {
     return { allowed: false, code: BridgeErrorCode.CAPABILITY_DISABLED, reason: 'navigation disabled in extension' };
   }
-  if ((method.startsWith('Input.') || method === 'DOM.focus') && !capabilities.allowInteraction) {
+  if ((method.startsWith('Input.') || method === 'DOM.focus' || method === 'Page.handleJavaScriptDialog') && !capabilities.allowInteraction) {
     return { allowed: false, code: BridgeErrorCode.CAPABILITY_DISABLED, reason: 'interaction disabled in extension' };
   }
   if (method === 'DOM.setFileInputFiles' && !capabilities.allowFileTransfer) {

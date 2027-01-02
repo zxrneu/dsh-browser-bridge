@@ -12,19 +12,36 @@
         <span id="status-dot" class="dot dot-disconnected" aria-hidden="true"></span>
         <h1>DSH Browser Bridge</h1>
         <span id="mode-pill" class="pill">native</span>
+        <button id="btn-pause" class="btn btn-warn-xs" type="button" title="一键急停：卸载全部调试器并冻结 Agent 操作">暂停</button>
       </div>
       <div id="status-text" class="status-sub">未连接</div>
     </header>
+
+    <div id="pause-banner" class="banner banner-pause" hidden role="status">
+      <strong>已暂停托管（急停中）</strong>：全部调试器已卸载，Agent 新请求将被立即拒绝。点击右上角「恢复」即可无缝续接。
+    </div>
 
     <div id="banner" class="banner" hidden role="alert"></div>
 
     <section class="card">
       <div class="section-head">
-        <h2>连接与配对</h2>
+        <h2>连接与多实例 Profile</h2>
         <div class="btn-row">
           <button id="btn-connect" class="btn btn-primary" type="button">连接</button>
           <button id="btn-disconnect" class="btn btn-ghost" type="button" hidden>断开</button>
         </div>
+      </div>
+
+      <div class="profile-row">
+        <select id="profile-select" aria-label="选择 DSH 实例 Profile"></select>
+        <button id="btn-rename-profile" class="btn btn-ghost btn-xs" type="button" title="重命名当前 Profile">改名</button>
+        <button id="btn-delete-profile" class="btn btn-danger-xs" type="button" title="删除当前 Profile">删除</button>
+      </div>
+
+      <div id="rename-row" class="inline-form rename-row" hidden>
+        <input id="input-rename-profile" type="text" placeholder="输入新的实例名称" autocomplete="off" />
+        <button id="btn-confirm-rename" class="btn btn-primary btn-xs" type="button">保存</button>
+        <button id="btn-cancel-rename" class="btn btn-ghost btn-xs" type="button">取消</button>
       </div>
 
       <button id="btn-pair-active" class="btn btn-secondary btn-full" type="button">
@@ -32,7 +49,7 @@
       </button>
 
       <label class="field">
-        <span>或粘贴配对码（`dsh-bridge-pair:...`）</span>
+        <span>或粘贴配对码（`dsh-bridge-pair:...`，不同地址将自动建新 Profile）</span>
         <div class="inline-form">
           <input id="input-pair-code" type="password" placeholder="dsh-bridge-pair:..." autocomplete="off" />
           <button id="btn-apply-pair" class="btn btn-primary" type="button">配对</button>
@@ -41,6 +58,10 @@
 
       <details class="manual-details">
         <summary>手动填写地址与 Token</summary>
+        <label class="field">
+          <span>实例名称（可选）</span>
+          <input id="input-profile-label" type="text" placeholder="例如：云端生产 DSH / 本地开发" />
+        </label>
         <label class="field">
           <span>WebSocket 地址</span>
           <input id="input-ws-url" type="url" placeholder="wss://cloud.example.com/u/alice/_browser_bridge/ws" />
@@ -58,19 +79,22 @@
         <h2>DSH 托管标签页</h2>
         <button id="btn-authorize-tab" class="btn btn-primary" type="button">加入当前页</button>
       </div>
-      <p class="hint">仅蓝色 <strong>DSH</strong> 标签组内的页面可被 Agent 访问，其他个人页面完全隔离。</p>
+      <p class="hint">仅蓝色 <strong>DSH</strong> 标签组内的页面可被 Agent 访问（支持右键菜单或 <code>Alt+Shift+D</code> 快捷切换）。</p>
       <ul id="tab-list" class="tab-list"></ul>
     </section>
 
     <section class="card">
-      <h2>安全能力开关（扩展端硬拦截）</h2>
+      <div class="section-head">
+        <h2>当前 Profile 安全开关</h2>
+        <span id="caps-profile-tag" class="pill pill-muted">默认实例</span>
+      </div>
       <div class="toggles">
         <label class="toggle-row">
           <span>允许网页交互（点击 / 输入 / 导航）</span>
           <input id="cap-interaction" type="checkbox" />
         </label>
         <label class="toggle-row">
-          <span>允许读取调试信息（Console / Network / DOM）</span>
+          <span>允许读取调试信息（Console / Network / DOM / 导出）</span>
           <input id="cap-debug" type="checkbox" />
         </label>
         <label class="toggle-row warn-row">
@@ -93,6 +117,14 @@
           <button id="btn-save-caps" class="btn btn-ghost" type="button">保存</button>
         </div>
       </label>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>近期操作审计</h2>
+        <button id="btn-clear-audit" class="btn btn-ghost btn-xs" type="button">清空</button>
+      </div>
+      <ul id="audit-list" class="audit-list"></ul>
     </section>
 
     <section id="transfers-card" class="card" hidden>

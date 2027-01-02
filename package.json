@@ -1,6 +1,6 @@
 {
   "name": "dsh-browser-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Harness (DSH) plugin bridging authorized tabs in your real local Chrome browser over WebSocket with native browser tools and Playwright/Chrome DevTools CDP relay modes",
   "license": "MIT",
   "repository": {
@@ -70,6 +70,7 @@
     "sync": "node scripts/sync-shared.mjs",
     "check:sync": "node scripts/sync-shared.mjs --check",
     "pack:extension": "node scripts/pack-extension.mjs",
+    "pack:store": "node scripts/pack-extension.mjs --store",
     "check:zip": "node scripts/pack-extension.mjs --check",
     "test:protocol": "node --test packages/protocol/tests/*.test.mjs",
     "test:extension": "node --test extension/tests/*.test.mjs",

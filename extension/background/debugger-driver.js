@@ -33,6 +33,12 @@ export function createDebuggerDriver(chromeApi, tabManager) {
   }
 
   async function attachTab(tabId) {
+    const session = await getSessionState(chromeApi.storage.session);
+    if (session.paused) {
+      const err = new Error('DSH Browser Bridge is currently paused by the user. Resume it in the Chrome extension or DSH panel.');
+      err.code = BridgeErrorCode.BRIDGE_PAUSED;
+      throw err;
+    }
     const { tab } = await tabManager.assertTabAuthorized(tabId);
     if (!(await isAttached(tabId))) {
       try {
@@ -53,6 +59,16 @@ export function createDebuggerDriver(chromeApi, tabManager) {
         } catch {
           // Best-effort domain initialization.
         }
+      }
+      // Best-effort OOPIF flattened auto-attach so cross-origin iframes are observable when needed.
+      try {
+        await chromeApi.debugger.sendCommand({ tabId }, 'Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        });
+      } catch {
+        // Not all tabs/Chrome builds permit Target.setAutoAttach on page targets.
       }
     }
     return {
@@ -91,6 +107,12 @@ export function createDebuggerDriver(chromeApi, tabManager) {
    * Execute an arbitrary CDP command on an authorized tab after enforcing hard capability gates.
    */
   async function sendCommand(tabId, method, params = {}, opts = {}) {
+    const session = await getSessionState(chromeApi.storage.session);
+    if (session.paused) {
+      const err = new Error('DSH Browser Bridge is currently paused by the user. Resume it in the Chrome extension or DSH panel.');
+      err.code = BridgeErrorCode.BRIDGE_PAUSED;
+      throw err;
+    }
     const { capabilities } = await tabManager.assertTabAuthorized(tabId);
     if (!opts.internalTrustedHelper) {
       const gate = checkCdpMethodAllowed(method, capabilities, { params, directExtensionCdp: true });

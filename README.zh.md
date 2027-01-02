@@ -42,9 +42,9 @@ flowchart LR
   subgraph Host["DeepSeek Harness（本地单机或远端云容器）"]
     WS["零依赖 RFC 6455 WS 服务<br/>Token 鉴权 + Origin / CORS 校验"]
     GuardHost["宿主双层护栏引擎<br/>高危操作 fail-closed 审批卡片"]
-    Native["Mode 1：原生工具（默认）<br/>19 个内置 Cordis 浏览器工具"]
-    Relay["Mode 2：虚拟 CDP Relay<br/>127.0.0.1 → Playwright / DevTools MCP"]
-    FT["双向文件传输管理器<br/>realpath 沙箱 + 60s 一次性票据"]
+    Native["Mode 1：原生工具（默认）<br/>24 个内置 Cordis 浏览器工具"]
+    Relay["Mode 2：虚拟 CDP Relay<br/>127.0.0.1 → Playwright / DevTools / External"]
+    FT["双向文件传输与 PDF/HAR 导出<br/>realpath 沙箱 + 60s 一次性票据"]
     WS <--> GuardHost
     GuardHost <--> Native
     GuardHost <--> Relay
@@ -58,18 +58,20 @@ flowchart LR
 
 ## 核心特性
 
-- **零构建、零外部依赖**：纯 Node 20+ ESM Host 插件（内置标准 RFC 6455 WebSocket 服务端）+ 经典 Web 客户端模块 + 确定性预打包的 Chrome MV3 扩展（`assets/dsh-browser-bridge-extension.zip`），安装时无需执行任何 build 脚本。
+- **零构建、零外部依赖**：纯 Node 20+ ESM Host 插件（内置标准 RFC 6455 WebSocket 服务端）+ 经典 Web 客户端模块 + 确定性预打包的 Chrome MV3 扩展（`assets/dsh-browser-bridge-extension.zip`；另提供 `npm run pack:store` 生成 Chrome Web Store 上架包，合规指南见 [docs/chrome-web-store.md](./docs/chrome-web-store.md)）。
 - **双模式热切换**：
-  - **Mode 1（`native`，默认）**：**19 个原生 Cordis 浏览器工具**（`browser_tabs`、`browser_open_tab`、`browser_close_tab`、`browser_navigate`、带 `@eN` 编号与密码脱敏的 `browser_snapshot`、`browser_click`、`browser_type`、`browser_press_key`、`browser_hover`、`browser_scroll`、`browser_wait_for`、`browser_screenshot`、`browser_console_logs`、`browser_network_requests`、`browser_dom_inspect`、`browser_upload_file`、`browser_downloads`，以及受控的 `browser_evaluate` / `browser_cookies`）。
-  - **Mode 2（`cdp-relay`）**：本地回环虚拟 Browser 级 CDP 服务（`127.0.0.1:<port>`），可按需挂载 `@playwright/mcp` 或 `chrome-devtools-mcp`，并透明桥接跨网络的 `DOM.setFileInputFiles` 文件上传（严禁透传读取本机任意路径）。
-- **蓝色 `DSH` 标签组强隔离**：Agent 仅能看到和操作你手动加入蓝色 **`DSH`** 标签组的页面；将标签页拖出该组或跳转到黑名单域名会立即断开 debugger。
+  - **Mode 1（`native`，默认）**：**24 个原生 Cordis 浏览器工具**，覆盖标签页管理（`browser_tabs`、`browser_open_tab`、`browser_activate_tab`、`browser_close_tab`、`browser_navigate`）、页面感知与安全提取（支持仅交互过滤/子树/iframe 合并与密码脱敏的 `browser_snapshot`、无需 `allowEval` 的 `browser_extract_text`）、真实可信交互（支持 Shadow DOM `>>>` 穿透的 `browser_click`、`browser_type(clear)`、`browser_select_option`、`browser_press_key(modifiers)`、`browser_handle_dialog`、`browser_hover`、`browser_scroll`、支持条件等待的 `browser_wait_for`）、调试与归档（`browser_screenshot`、`browser_console_logs`、可过滤 `browser_network_requests`、`browser_dom_inspect`、PDF/HAR 导出 `browser_export`）、文件互通（`browser_upload_file`、`browser_downloads`）及受控高危能力（`browser_evaluate`、`browser_cookies`）。
+  - **Mode 2（`cdp-relay`）**：本地回环虚拟 Browser 级 CDP 服务（`127.0.0.1:<port>`），支持在 Web UI 自由切换 `@playwright/mcp`、`chrome-devtools-mcp` 或 `external`（暴露本地端点供外部脚本/Agent 复用），并透明桥接跨网络的 `DOM.setFileInputFiles` 文件上传。
+- **蓝色 `DSH` 标签组强隔离 + 零摩擦授权**：支持右键菜单「加入 / 移出 DSH 托管标签组」与全局快捷键 **`Alt+Shift+D`** 一键切换；将标签页拖出该组或跳转到黑名单域名会立即断开 debugger。
+- **人机协作、硬急停与实时审计**：扩展 Popup 与 DSH 面板同步展示**近期 Agent 操作审计流**，并提供**一键暂停（Kill Switch）**——立即卸载全部标签页调试器（Chrome 黄色调试横幅秒消失）并冻结新调用（返回 `BRIDGE_PAUSED`），同时保留配对与标签组，恢复后无缝续接。
+- **多 DSH 实例 Profile 独立隔离**：Chrome 扩展支持保存多个本地/云端 DSH 连接 Profile，每个 Profile 拥有独立的连接地址、Token、安全开关与域名黑名单；切换时自动断开旧连接并卸载调试器。
 - **双层安全护栏**：
-  - **扩展端硬开关**：`allowEval`、`allowCookies`、`allowFileTransfer` 默认全部关闭，支持配置 `blockedOriginPatterns` 黑名单，且永久禁止访问 `chrome://`、`file://`、`javascript:`、`data:` 等特权协议。
-  - **DSH 审批卡片**：敏感操作、文件上传、JS 执行、Cookie 读取均触发 `ctx.approval.request()`（`native` 与 `cdp-relay` 双模式下审批通道不可用时均严格 fail-closed 拒绝）。
-- **双向安全文件传输**：
+  - **扩展端硬开关**：`allowEval`、`allowCookies`、`allowFileTransfer` 默认全部关闭，支持按 Profile 配置 `blockedOriginPatterns` 黑名单，且永久禁止访问 `chrome://`、`file://`、`javascript:`、`data:` 等特权协议。
+  - **DSH 审批卡片**：敏感操作、文件上传、JS 执行、Cookie 读取及含敏感请求头的 HAR 导出均触发 `ctx.approval.request()`（`native` 与 `cdp-relay` 双模式下审批通道不可用时均严格 fail-closed 拒绝）。
+- **双向安全文件传输与 PDF/HAR 导出**：
   - 工作区 → 本地网页（支持 `<input type="file">`、拖拽 Dropzone、粘贴与 `chrome.downloads` 兜底），严格校验 `realpath` 工作区边界并屏蔽 `.env*` / `.ssh` / `.aws` / `*.pem` / `*.key` 等敏感凭证文件。
-  - 本地网页 HTTP / `blob:` 下载捕获 → `<workspace>/downloads/`（≤4 MiB 走 WSS 分片，4–100 MiB 走 60 秒一次性 HTTPS 流式传输票据）。
-- **内置 DSH Web 控制面板**：直接集成在 DSH **插件（Plugins）** 页面中，支持一键下载 Chrome 扩展压缩包、60 秒一键配对、模式切换、查看/移除托管标签页以及 Token 轮换/吊销。
+  - 本地网页 HTTP / `blob:` 下载捕获及 PDF/HAR 调试导出 → `<workspace>/downloads/`（≤4 MiB 走 WSS 分片，4–100 MiB 走 60 秒一次性 HTTPS 流式传输票据）。
+- **内置 DSH Web 控制面板**：直接集成在 DSH **插件（Plugins）** 页面中，支持一键下载扩展、60 秒一键配对、硬急停暂停、完整模式/CDP Provider 切换与本地端点复制、扩展版本升级检测、一键连接自检、操作审计流以及 Token 轮换/吊销。
 
 ---
 

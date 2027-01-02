@@ -1,4 +1,5 @@
 export declare const PROTOCOL_VERSION: '1';
+export declare const EXTENSION_COMPAT_VERSION: string;
 export declare const WS_SUBPROTOCOL: 'dsh-browser-bridge.v1';
 export declare const WS_AUTH_SUBPROTOCOL_PREFIX: 'dsh-bridge-auth.';
 export declare const TOKEN_PREFIX: 'dshbb_v1_';
@@ -24,6 +25,8 @@ export type BridgeErrorCodeValue =
   | 'TAB_NOT_AUTHORIZED'
   | 'TAB_NOT_FOUND'
   | 'CAPABILITY_DISABLED'
+  | 'BRIDGE_PAUSED'
+  | 'DIALOG_OPEN'
   | 'APPROVAL_DENIED'
   | 'APPROVAL_UNAVAILABLE'
   | 'EXTENSION_DISCONNECTED'
@@ -58,6 +61,19 @@ export interface ManagedTabInfo {
   readonly groupId?: number;
 }
 
+export interface BridgeAuditEntry {
+  readonly id: string;
+  readonly ts: number;
+  readonly source: 'native' | 'cdp-relay' | 'extension' | 'admin';
+  readonly action: string;
+  readonly target: string;
+  readonly tabId?: number;
+  readonly ok: boolean;
+  readonly durationMs?: number;
+  readonly summary: string;
+  readonly errorCode?: string;
+}
+
 export interface PairingPayload {
   readonly v?: string;
   readonly wsUrl: string;
@@ -68,6 +84,8 @@ export interface PairingPayload {
 export declare const DEFAULT_EXTENSION_CAPABILITIES: ExtensionCapabilities;
 
 export declare function normalizeCapabilities(raw: unknown): ExtensionCapabilities;
+export declare function compareSemver(a: string | null | undefined, b: string | null | undefined): number;
+export declare function normalizeAuditEntry(raw: unknown): BridgeAuditEntry;
 export declare function isValidBridgeTokenFormat(token: unknown): token is string;
 export declare function isValidTicketId(value: unknown): value is string;
 export declare function parseBridgeSubprotocols(headerValue: string | string[] | undefined): {

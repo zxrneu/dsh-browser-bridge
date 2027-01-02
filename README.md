@@ -42,9 +42,9 @@ flowchart LR
   subgraph Host["DeepSeek Harness (Local or Remote / Cloud Container)"]
     WS["Zero-Dep RFC 6455 WS Bridge<br/>Token Auth + Origin/CORS Guard"]
     GuardHost["Host Guardrail Engine<br/>Fail-closed ctx.approval.request()"]
-    Native["Mode 1: Native Tools (default)<br/>19 Cordis Browser Tools"]
-    Relay["Mode 2: Virtual CDP Relay<br/>127.0.0.1 → Playwright / DevTools MCP"]
-    FT["File Transfer Manager<br/>realpath sandbox + 60s single-use tickets"]
+    Native["Mode 1: Native Tools (default)<br/>24 Cordis Browser Tools"]
+    Relay["Mode 2: Virtual CDP Relay<br/>127.0.0.1 → Playwright / DevTools / External"]
+    FT["File Transfer & PDF/HAR Exports<br/>realpath sandbox + 60s single-use tickets"]
     WS <--> GuardHost
     GuardHost <--> Native
     GuardHost <--> Relay
@@ -58,18 +58,20 @@ flowchart LR
 
 ## Highlights
 
-- **Zero-Build, Zero-Dependency Bundle**: Pure Node 20+ ESM host plugin (including a built-in RFC 6455 WebSocket server) + classic Web client module + deterministic pre-packaged MV3 Chrome extension (`assets/dsh-browser-bridge-extension.zip`). Installs cleanly in DSH without running any build scripts.
+- **Zero-Build, Zero-Dependency Bundle**: Pure Node 20+ ESM host plugin (including a built-in RFC 6455 WebSocket server) + classic Web client module + deterministic pre-packaged MV3 Chrome extension (`assets/dsh-browser-bridge-extension.zip`, plus `npm run pack:store` for Chrome Web Store / Edge Add-ons submission; see [docs/chrome-web-store.md](./docs/chrome-web-store.md)).
 - **Two Hot-Switchable Operating Modes**:
-  - **Mode 1 (`native`, default)**: **19 native Cordis browser tools** (`browser_tabs`, `browser_open_tab`, `browser_close_tab`, `browser_navigate`, `browser_snapshot` with `@eN` refs & password redaction, `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_scroll`, `browser_wait_for`, `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_dom_inspect`, `browser_upload_file`, `browser_downloads`, plus guarded `browser_evaluate` and `browser_cookies`).
-  - **Mode 2 (`cdp-relay`)**: Loopback virtual Browser-level CDP multiplexer (`127.0.0.1:<port>`) mounting `@playwright/mcp` or `chrome-devtools-mcp` on demand, with transparent cross-network `DOM.setFileInputFiles` bridging and no raw local-filesystem pass-through.
-- **Dedicated Tab Group Isolation**: Only tabs explicitly placed in the blue **`DSH`** Chrome Tab Group are visible or controllable by the Agent. Dragging a tab out of the group or navigating to a blocked origin immediately detaches the debugger.
+  - **Mode 1 (`native`, default)**: **24 native Cordis browser tools** covering tab management (`browser_tabs`, `browser_open_tab`, `browser_activate_tab`, `browser_close_tab`, `browser_navigate`), page understanding (`browser_snapshot` with `interactiveOnly`, CSS/Shadow-DOM subtree scoping, multi-frame iframe merging & password redaction; `browser_extract_text` Markdown/text extraction without `allowEval`), trusted interaction (Shadow DOM `>>>` piercing `browser_click`, `browser_type(clear)`, `browser_select_option`, `browser_press_key(modifiers)`, `browser_handle_dialog`, `browser_hover`, `browser_scroll`, conditional `browser_wait_for`), debugging & exports (`browser_screenshot`, `browser_console_logs`, filtered `browser_network_requests`, `browser_dom_inspect`, `browser_export` for PDF/HAR), file transfer (`browser_upload_file`, `browser_downloads`), and guarded high-risk tools (`browser_evaluate`, `browser_cookies`).
+  - **Mode 2 (`cdp-relay`)**: Loopback virtual Browser-level CDP multiplexer (`127.0.0.1:<port>`) supporting `@playwright/mcp`, `chrome-devtools-mcp`, or `external` (exposes the loopback CDP endpoint in the UI for external scripts/agents), with transparent cross-network `DOM.setFileInputFiles` bridging.
+- **Dedicated Tab Group Isolation + Zero-Friction Authorization**: Authorize/unauthorize tabs via right-click context menu or **`Alt+Shift+D`** shortcut. Dragging a tab out of the blue **`DSH`** group or navigating to a blocked origin immediately detaches the debugger.
+- **Human-in-the-Loop Audit & Hard-Pause Kill Switch**: Real-time Agent action audit log synced between Chrome popup and DSH panel, plus one-click **Pause** that immediately detaches all debuggers (clearing Chrome's debugging banner) while preserving pairing & tab group and rejecting new calls with `BRIDGE_PAUSED`.
+- **Multi-Profile DSH Connections**: Save and switch across multiple local/cloud DSH instances in the extension, each with its own independent `wsUrl`, token, security toggles, and domain blocklist.
 - **Dual-Layer Security**:
-  - **Extension hard toggles**: `allowEval`, `allowCookies`, and `allowFileTransfer` default to **OFF**, plus configurable `blockedOriginPatterns` (`chrome://`, `file://`, `javascript:`, `data:` are always blocked).
-  - **DSH approval cards**: Sensitive interactions, file uploads, JS eval, and cookie access trigger `ctx.approval.request()` (**fail-closed** when unavailable, in both `native` and `cdp-relay` modes).
-- **Bidirectional File Transfer**:
-  - Workspace → local webpage (`<input type="file">`, Dropzone, paste, or `chrome.downloads` fallback) with strict `realpath` workspace containment and credential file blocking (`.env*`, `.ssh`, `.aws`, `*.pem`, `*.key`, etc.).
-  - Local webpage HTTP / `blob:` download capture → `<workspace>/downloads/` (WSS chunking ≤4 MiB, 60s single-use HTTPS streaming ticket 4–100 MiB).
-- **Built-in DSH Web UI Panel**: Appears in the DSH **Plugins** page with one-click Chrome extension `.zip` download, 60-second one-click pairing, mode switcher, authorized tab list, and token rotation/revocation.
+  - **Extension hard toggles**: `allowEval`, `allowCookies`, and `allowFileTransfer` default to **OFF** per profile, plus configurable `blockedOriginPatterns` (`chrome://`, `file://`, `javascript:`, `data:` are always blocked).
+  - **DSH approval cards**: Sensitive interactions, file uploads, JS eval, cookie reads, and unredacted HAR exports trigger `ctx.approval.request()` (**fail-closed** when unavailable, in both `native` and `cdp-relay` modes).
+- **Bidirectional File Transfer & PDF/HAR Export**:
+  - Workspace → local webpage (`<input type="file">`, Dropzone, paste, or `chrome.downloads` fallback) with strict `realpath` workspace containment and credential file blocking.
+  - Local webpage HTTP / `blob:` download capture and PDF/HAR debug exports → `<workspace>/downloads/` (WSS chunking ≤4 MiB, 60s single-use HTTPS streaming ticket 4–100 MiB).
+- **Built-in DSH Web UI Panel**: Integrated into the DSH **Plugins** page with one-click extension `.zip` download, 60s pairing, hard-pause toggle, full CDP provider switcher & copyable loopback endpoint, extension version mismatch warning, one-click connection diagnostics, live audit log, and token rotation/revocation.
 
 ---
 

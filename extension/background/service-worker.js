@@ -1,8 +1,9 @@
 /**
- * Manifest V3 Service Worker entrypoint for DSH Browser Bridge.
+ * Manifest V3 Service Worker entrypoint for DSH Browser Bridge (v0.2.0).
  * - Registers all chrome.* listeners synchronously at top level.
  * - Persists all state to chrome.storage.local / chrome.storage.session.
- * - Delegates WebSocket long-lived transport and HTTPS streaming transfers to the Offscreen Document.
+ * - Supports multi-profile DSH connections, hard-pause kill switch, real-time audit sync,
+ *   context menu + global shortcut tab authorization, and fixed trusted page helpers.
  */
 import {
   BridgeErrorCode,
@@ -15,16 +16,32 @@ import {
   isValidBridgeTokenFormat,
   parseRpcFrame,
 } from '../shared/protocol.js';
-import { getLocalConfig, getSessionState, patchLocalConfig, patchSessionState } from './storage.js';
+import {
+  appendRecentAudit,
+  deleteProfile,
+  getLocalConfig,
+  getSessionState,
+  patchLocalConfig,
+  patchSessionState,
+  renameProfile,
+  switchProfile,
+  upsertProfile,
+} from './storage.js';
 import { createTabGroupManager } from './tab-group-manager.js';
 import { createDebuggerDriver } from './debugger-driver.js';
 import { createExtensionFileTransfer } from './file-transfer.js';
+import { createPageHelpers } from './page-helpers.js';
 
 const OFFSCREEN_URL = 'offscreen/offscreen.html';
 const WATCHDOG_ALARM = 'dsh-bridge-watchdog';
+const CONTEXT_MENU_TOGGLE_TAB = 'dsh-toggle-authorize-tab';
+const CONTEXT_MENU_TOGGLE_PAUSE = 'dsh-toggle-pause-bridge';
+
+const PAUSED_ALLOWED_RPC_METHODS = new Set(['bridge/ping', 'tab/list', 'bridge/setPaused']);
 
 const tabManager = createTabGroupManager(chrome);
 const debuggerDriver = createDebuggerDriver(chrome, tabManager);
+const pageHelpers = createPageHelpers({ tabManager, debuggerDriver });
 
 // Pending RPC requests initiated by the extension toward remote DSH (e.g. file/requestUploadTicket).
 const pendingRemoteCalls = new Map();
@@ -116,7 +133,12 @@ const fileTransfer = createExtensionFileTransfer({
   sendToOffscreen,
 });
 
-async function updateBadge(state, tabCount = 0) {
+async function updateBadge(state, tabCount = 0, paused = false) {
+  if (paused && state === 'connected') {
+    await chrome.action.setBadgeText({ text: 'PAUSE' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#EA580C' });
+    return;
+  }
   const map = {
     connected: { text: tabCount > 0 ? String(tabCount) : 'ON', color: '#16A34A' },
     connecting: { text: '...', color: '#2563EB' },
@@ -129,15 +151,109 @@ async function updateBadge(state, tabCount = 0) {
   await chrome.action.setBadgeBackgroundColor({ color: cfg.color });
 }
 
+function setupContextMenus() {
+  if (!chrome.contextMenus || typeof chrome.contextMenus.create !== 'function') return;
+  const ignoreLastError = () => {
+    void chrome.runtime?.lastError;
+  };
+  try {
+    chrome.contextMenus.removeAll?.(() => {
+      ignoreLastError();
+      try {
+        chrome.contextMenus.create(
+          {
+            id: CONTEXT_MENU_TOGGLE_TAB,
+            title: '加入 / 移出 DSH 托管标签组',
+            contexts: ['page', 'frame', 'selection', 'link'],
+          },
+          ignoreLastError,
+        );
+        chrome.contextMenus.create(
+          {
+            id: CONTEXT_MENU_TOGGLE_PAUSE,
+            title: '暂停 / 恢复 DSH 浏览器托管',
+            contexts: ['page', 'action'],
+          },
+          ignoreLastError,
+        );
+      } catch {
+        // Ignore duplicate menu registration errors.
+      }
+    });
+  } catch {
+    // Ignore environments without contextMenus.
+  }
+}
+
 async function broadcastHello() {
-  const [config, tabs] = await Promise.all([getLocalConfig(), tabManager.listAuthorizedTabs()]);
+  const [config, session, tabs] = await Promise.all([
+    getLocalConfig(),
+    getSessionState(),
+    tabManager.listAuthorizedTabs(),
+  ]);
+  await patchLocalConfig({ lastConnectedAt: Date.now() }).catch(() => {});
   await notifyRemote('bridge/hello', {
     extensionVersion: chrome.runtime.getManifest().version,
     browserInfo: navigator.userAgent,
     capabilities: config.capabilities,
+    paused: Boolean(session.paused),
+    profileLabel: config.label,
     tabs,
   });
-  await updateBadge('connected', tabs.length);
+  await updateBadge('connected', tabs.length, Boolean(session.paused));
+}
+
+async function setPaused(paused, source = 'extension') {
+  const nextPaused = Boolean(paused);
+  if (nextPaused) {
+    // Hard kill switch: immediately detach all debuggers so Chrome's debugging infobar disappears right away,
+    // while preserving the WebSocket pairing and the blue DSH tab group.
+    await debuggerDriver.detachAll();
+  }
+  const session = await patchSessionState({ paused: nextPaused });
+  const tabs = await tabManager.listAuthorizedTabs();
+  await updateBadge(session.connectionState, tabs.length, nextPaused);
+  if (session.connectionState === 'connected') {
+    await notifyRemote('bridge/pauseChanged', { paused: nextPaused }).catch(() => {});
+    await notifyRemote('tab/updated', { tabs }).catch(() => {});
+  }
+  await appendRecentAudit({
+    source,
+    action: nextPaused ? 'bridge_pause' : 'bridge_resume',
+    target: 'extension',
+    ok: true,
+    summary: nextPaused ? '已暂停托管并卸载全部调试器' : '已恢复托管',
+  });
+  return { ok: true, paused: nextPaused, tabs };
+}
+
+async function toggleAuthorizeTabById(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  const managedGroupId = await tabManager.findManagedGroupId();
+  const inGroup = managedGroupId !== null && tab.groupId === managedGroupId;
+  let action;
+  if (inGroup) {
+    await debuggerDriver.detachTab(tabId);
+    await tabManager.unauthorizeTab(tabId);
+    action = 'unauthorize';
+  } else {
+    await tabManager.authorizeTab(tabId);
+    action = 'authorize';
+  }
+  const [tabs, session] = await Promise.all([tabManager.listAuthorizedTabs(), getSessionState()]);
+  if (session.connectionState === 'connected') {
+    await updateBadge('connected', tabs.length, Boolean(session.paused));
+    await notifyRemote('tab/updated', { tabs }).catch(() => {});
+  }
+  await appendRecentAudit({
+    source: 'extension',
+    action: action === 'authorize' ? 'tab_authorize' : 'tab_unauthorize',
+    target: tab.url || `tab#${tabId}`,
+    tabId,
+    ok: true,
+    summary: action === 'authorize' ? `已加入 DSH 组：${tab.title || tab.url}` : `已移出 DSH 组：${tab.title || tab.url}`,
+  });
+  return { ok: true, action, tabId, tabs };
 }
 
 async function connectBridge() {
@@ -173,14 +289,25 @@ async function disconnectBridge() {
 }
 
 async function dispatchRemoteRequest(id, method, params) {
+  const startedAt = Date.now();
   try {
+    const session = await getSessionState();
+    if (session.paused && !PAUSED_ALLOWED_RPC_METHODS.has(method)) {
+      const err = new Error('DSH Browser Bridge is currently paused by the user. Resume it in the Chrome extension or DSH panel.');
+      err.code = BridgeErrorCode.BRIDGE_PAUSED;
+      throw err;
+    }
+
     let result;
     switch (method) {
       case 'bridge/ping':
-        result = { ts: Date.now() };
+        result = { ts: Date.now(), paused: Boolean(session.paused), extensionVersion: chrome.runtime.getManifest().version };
+        break;
+      case 'bridge/setPaused':
+        result = await setPaused(Boolean(params?.paused), 'admin');
         break;
       case 'tab/list':
-        result = { tabs: await tabManager.listAuthorizedTabs() };
+        result = { tabs: await tabManager.listAuthorizedTabs(), paused: Boolean(session.paused) };
         break;
       case 'tab/create':
         result = await tabManager.createAuthorizedTab(params?.url, params?.active ?? true);
@@ -210,6 +337,15 @@ async function dispatchRemoteRequest(id, method, params) {
           { cdpSessionId: params?.cdpSessionId },
         );
         break;
+      case 'page/extractText':
+        result = await pageHelpers.extractText(params ?? {});
+        break;
+      case 'page/selectOption':
+        result = await pageHelpers.selectOption(params ?? {});
+        break;
+      case 'page/pierceQuery':
+        result = await pageHelpers.pierceQuery(params ?? {});
+        break;
       case 'file/chunk':
         result = fileTransfer.receiveChunk(params ?? {});
         break;
@@ -231,11 +367,46 @@ async function dispatchRemoteRequest(id, method, params) {
         throw err;
       }
     }
+
+    if (session.remoteMode === 'cdp-relay' && method === 'cdp/send' && typeof params?.method === 'string') {
+      const m = params.method;
+      if (
+        m.startsWith('Page.navigate') ||
+        m.startsWith('Input.') ||
+        m === 'Runtime.evaluate' ||
+        m === 'Page.printToPDF' ||
+        m === 'Page.captureScreenshot' ||
+        m === 'Network.getCookies'
+      ) {
+        await appendRecentAudit({
+          source: 'cdp-relay',
+          action: m,
+          target: `tab#${params?.tabId ?? '?'}`,
+          tabId: typeof params?.tabId === 'number' ? params.tabId : undefined,
+          ok: true,
+          durationMs: Date.now() - startedAt,
+          summary: `CDP ${m}`,
+        });
+      }
+    }
+
     await sendWsFrame(createRpcResult(id, result));
   } catch (err) {
     const code = err?.code || BridgeErrorCode.INTERNAL_ERROR;
     const message = err?.message || String(err);
-    await sendWsFrame(createRpcError(id, code, message));
+    if (code === BridgeErrorCode.BRIDGE_PAUSED || code === BridgeErrorCode.CAPABILITY_DISABLED || code === BridgeErrorCode.FORBIDDEN) {
+      await appendRecentAudit({
+        source: 'extension',
+        action: method === 'cdp/send' && params?.method ? `cdp:${params.method}` : method,
+        target: typeof params?.tabId === 'number' ? `tab#${params.tabId}` : 'bridge',
+        tabId: typeof params?.tabId === 'number' ? params.tabId : undefined,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        summary: message.slice(0, 180),
+        errorCode: code,
+      }).catch(() => {});
+    }
+    await sendWsFrame(createRpcError(id, code, message, err?.data));
   }
 }
 
@@ -252,6 +423,8 @@ async function handleIncomingWsText(text) {
       await notifyRemote('bridge/pong', { ts: Date.now() });
     } else if (frame.method === 'bridge/modeChanged' && typeof frame.params?.mode === 'string') {
       await patchSessionState({ remoteMode: frame.params.mode });
+    } else if (frame.method === 'bridge/audit' && frame.params) {
+      await appendRecentAudit(frame.params);
     } else if (frame.method === 'file/chunk') {
       fileTransfer.receiveChunk(frame.params ?? {});
     }
@@ -270,6 +443,7 @@ async function handleIncomingWsText(text) {
 
 chrome.runtime.onInstalled.addListener(async () => {
   await chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 1 });
+  setupContextMenus();
   const config = await getLocalConfig();
   if (config.desiredConnected && config.wsUrl && config.token) {
     await connectBridge().catch(() => {});
@@ -278,11 +452,37 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 chrome.runtime.onStartup.addListener(async () => {
   await chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 1 });
+  setupContextMenus();
   const config = await getLocalConfig();
   if (config.desiredConnected && config.autoReconnect && config.wsUrl && config.token) {
     await connectBridge().catch(() => {});
   }
 });
+
+if (chrome.contextMenus?.onClicked?.addListener) {
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId === CONTEXT_MENU_TOGGLE_TAB && typeof tab?.id === 'number') {
+      await toggleAuthorizeTabById(tab.id).catch(() => {});
+    } else if (info.menuItemId === CONTEXT_MENU_TOGGLE_PAUSE) {
+      const session = await getSessionState();
+      await setPaused(!session.paused, 'extension').catch(() => {});
+    }
+  });
+}
+
+if (chrome.commands?.onCommand?.addListener) {
+  chrome.commands.onCommand.addListener(async (command) => {
+    if (command === 'toggle-authorize-tab') {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (typeof active?.id === 'number') {
+        await toggleAuthorizeTabById(active.id).catch(() => {});
+      }
+    } else if (command === 'toggle-pause-bridge') {
+      const session = await getSessionState();
+      await setPaused(!session.paused, 'extension').catch(() => {});
+    }
+  });
+}
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== WATCHDOG_ALARM) return;
@@ -348,7 +548,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
   if (session.connectionState === 'connected' && (changeInfo.url || changeInfo.title || changeInfo.groupId !== undefined)) {
     const tabs = await tabManager.listAuthorizedTabs();
-    await updateBadge('connected', tabs.length);
+    await updateBadge('connected', tabs.length, Boolean(session.paused));
     await notifyRemote('tab/updated', { tabs }).catch(() => {});
   }
 });
@@ -360,7 +560,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
   if (session.connectionState === 'connected') {
     const tabs = await tabManager.listAuthorizedTabs();
-    await updateBadge('connected', tabs.length);
+    await updateBadge('connected', tabs.length, Boolean(session.paused));
     await notifyRemote('tab/removed', { tabId, tabs }).catch(() => {});
   }
 });
@@ -383,9 +583,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       case 'OFFSCREEN_WS_STATUS': {
         const nextState = message.state || 'disconnected';
-        await patchSessionState({ connectionState: nextState, lastError: message.error || '' });
+        const session = await patchSessionState({ connectionState: nextState, lastError: message.error || '' });
         const tabs = nextState === 'connected' ? await tabManager.listAuthorizedTabs() : [];
-        await updateBadge(nextState, tabs.length);
+        await updateBadge(nextState, tabs.length, Boolean(session.paused));
         sendResponse({ ok: true });
         return;
       }
@@ -396,9 +596,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           tabManager.listAuthorizedTabs(),
           chrome.tabs.query({ active: true, currentWindow: true }),
         ]);
+        const safeProfiles = config.profiles.map((p) => ({
+          id: p.id,
+          label: p.label,
+          wsUrl: p.wsUrl,
+          hasToken: Boolean(p.token),
+          lastConnectedAt: p.lastConnectedAt,
+        }));
+        const { token: rawToken, ...safeConfig } = config;
         sendResponse({
           ok: true,
-          config: { ...config, hasToken: Boolean(config.token), tokenPreview: config.token ? config.token.slice(0, 14) + '…' : '' },
+          extensionVersion: chrome.runtime.getManifest().version,
+          config: {
+            ...safeConfig,
+            profiles: safeProfiles,
+            hasToken: Boolean(rawToken),
+            tokenPreview: rawToken ? rawToken.slice(0, 14) + '…' : '',
+          },
           session,
           tabs,
           activeTab: activeTabs[0]
@@ -415,15 +629,62 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const decoded = decodePairingCode(message.pairCode.trim());
           wsUrl = decoded.wsUrl;
           token = decoded.token;
-          label = decoded.label || label;
+          label = label || decoded.label || '';
         }
         if (!wsUrl || !isValidBridgeTokenFormat(token)) {
           sendResponse({ ok: false, error: 'Invalid WebSocket URL or Pairing Token format' });
           return;
         }
-        await patchLocalConfig({ wsUrl: wsUrl.trim(), token: token.trim(), label });
+        await debuggerDriver.detachAll();
+        await upsertProfile({
+          id: message.profileId,
+          wsUrl: wsUrl.trim(),
+          token: token.trim(),
+          label,
+          createNew: Boolean(message.createNew),
+        });
         const res = await connectBridge();
         sendResponse(res);
+        return;
+      }
+      case 'POPUP_SWITCH_PROFILE': {
+        await disconnectBridge();
+        const nextConfig = await switchProfile(message.profileId);
+        if (nextConfig.wsUrl && isValidBridgeTokenFormat(nextConfig.token)) {
+          const res = await connectBridge();
+          sendResponse(res);
+        } else {
+          sendResponse({ ok: true });
+        }
+        return;
+      }
+      case 'POPUP_RENAME_PROFILE': {
+        await renameProfile(message.profileId, message.label);
+        sendResponse({ ok: true });
+        return;
+      }
+      case 'POPUP_DELETE_PROFILE': {
+        const current = await getLocalConfig();
+        const deletingActive = current.activeProfileId === message.profileId;
+        if (deletingActive) {
+          await disconnectBridge();
+        }
+        const nextConfig = await deleteProfile(message.profileId);
+        if (deletingActive && nextConfig.wsUrl && isValidBridgeTokenFormat(nextConfig.token)) {
+          await connectBridge().catch(() => {});
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      case 'POPUP_TOGGLE_PAUSE': {
+        const session = await getSessionState();
+        const targetPaused = typeof message.paused === 'boolean' ? message.paused : !session.paused;
+        sendResponse(await setPaused(targetPaused, 'extension'));
+        return;
+      }
+      case 'POPUP_CLEAR_AUDIT': {
+        await patchSessionState({ recentAudit: [] });
+        sendResponse({ ok: true });
         return;
       }
       case 'POPUP_CONNECT':
@@ -439,22 +700,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         const added = await tabManager.authorizeTab(active.id);
-        const tabs = await tabManager.listAuthorizedTabs();
-        const session = await getSessionState();
+        const [tabs, session] = await Promise.all([tabManager.listAuthorizedTabs(), getSessionState()]);
         if (session.connectionState === 'connected') {
-          await updateBadge('connected', tabs.length);
+          await updateBadge('connected', tabs.length, Boolean(session.paused));
           await notifyRemote('tab/updated', { tabs }).catch(() => {});
         }
+        await appendRecentAudit({
+          source: 'extension',
+          action: 'tab_authorize',
+          target: added.url || `tab#${added.tabId}`,
+          tabId: added.tabId,
+          ok: true,
+          summary: `已加入 DSH 组：${added.title || added.url}`,
+        });
         sendResponse({ ok: true, tab: added, tabs });
         return;
       }
       case 'POPUP_UNAUTHORIZE_TAB': {
         await debuggerDriver.detachTab(message.tabId);
         await tabManager.unauthorizeTab(message.tabId);
-        const tabs = await tabManager.listAuthorizedTabs();
-        const session = await getSessionState();
+        const [tabs, session] = await Promise.all([tabManager.listAuthorizedTabs(), getSessionState()]);
         if (session.connectionState === 'connected') {
-          await updateBadge('connected', tabs.length);
+          await updateBadge('connected', tabs.length, Boolean(session.paused));
           await notifyRemote('tab/updated', { tabs }).catch(() => {});
         }
         sendResponse({ ok: true, tabs });
@@ -498,7 +765,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         const decoded = decodePairingCode(payload.pairCode);
-        await patchLocalConfig({ wsUrl: decoded.wsUrl, token: decoded.token, label: decoded.label || '' });
+        await debuggerDriver.detachAll();
+        await upsertProfile({
+          wsUrl: decoded.wsUrl,
+          token: decoded.token,
+          label: decoded.label || '',
+        });
         const res = await connectBridge();
         sendResponse(res);
         return;

@@ -30,6 +30,8 @@ export declare function createBrowserBridgeController(ctx: any, config?: Browser
     tokenMeta: Record<string, unknown>;
   };
   activateMode(nextMode: 'native' | 'cdp-relay', nextProvider?: string): Promise<Record<string, unknown>>;
+  setPaused(paused: boolean): Promise<Record<string, unknown>>;
+  runDiagnostics(): Promise<Record<string, unknown>>;
   getNativeTools(): readonly any[];
   getCdpRelay(): any;
   mount(): Promise<Record<string, unknown>>;
