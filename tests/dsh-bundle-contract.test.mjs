@@ -4,7 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createBrowserBridgeController } from '../lib/index.js';
+import { apply, createBrowserBridgeController } from '../lib/index.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -83,4 +83,26 @@ test('Reverse proxy x-forwarded-proto upgrades pairing wsUrl to wss://', () => {
   } finally {
     controller.dispose();
   }
+});
+
+test('Cordis 4 apply() returns undefined (with ctx.effect) or a disposer function, never a plain object', () => {
+  const cleanups = [];
+  const effectCtx = {
+    effect(fn) {
+      const dispose = fn();
+      assert.equal(typeof dispose, 'function');
+      cleanups.push(dispose);
+    },
+  };
+  const retWithEffect = apply(effectCtx, { staticToken: 'dshbb_v1_' + 'a'.repeat(40) });
+  assert.equal(retWithEffect, undefined, 'apply() must return undefined when ctx.effect is present (DSH 0.4.1+ Cordis)');
+  for (const d of cleanups) d();
+
+  const retWithoutEffect = apply({}, { staticToken: 'dshbb_v1_' + 'b'.repeat(40) });
+  assert.equal(typeof retWithoutEffect, 'function', 'apply() must return a cleanup function when ctx.effect is absent');
+  retWithoutEffect();
+
+  // Regression: popup.css enforces [hidden] over display:flex
+  const popupCss = readFileSync(resolve(ROOT, 'extension/popup/popup.css'), 'utf8');
+  assert.match(popupCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
 });

@@ -38,4 +38,4 @@ export declare function createBrowserBridgeController(ctx: any, config?: Browser
   dispose(): Promise<void>;
 };
 
-export declare function apply(ctx: any, config?: BrowserBridgeConfig): ReturnType<typeof createBrowserBridgeController>;
+export declare function apply(ctx: any, config?: BrowserBridgeConfig): void | (() => void);
