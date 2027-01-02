@@ -564,7 +564,7 @@ test('Regression: Cordis inject arrays, DSH __ModuleLoader__ client bundle, JSON
   assert.equal(typeof clientMod.apply, 'function');
   assert.equal(typeof clientMod.createBrowserBridgePanelElement, 'function');
 
-  // Verify apply(ctx) uses slots.inject('plugins.item', () => slots.register({ name: 'plugins.item', id: 'browser-bridge', ... }, Component))
+  // Verify apply(ctx) uses slots.inject('plugins.bundle.config', () => slots.register({ name: 'plugins.bundle.config', key: 'dsh-browser-bridge' }, Component))
   let slotRegistration = null;
   let injectedSlotName = null;
   let effectRegistered = false;
@@ -585,9 +585,9 @@ test('Regression: Cordis inject arrays, DSH __ModuleLoader__ client bundle, JSON
     },
   });
   assert.equal(effectRegistered, true);
-  assert.equal(injectedSlotName, 'plugins.item');
-  assert.equal(slotRegistration.options.name, 'plugins.item');
-  assert.equal(slotRegistration.options.id, 'browser-bridge');
+  assert.equal(injectedSlotName, 'plugins.bundle.config');
+  assert.equal(slotRegistration.options.name, 'plugins.bundle.config');
+  assert.equal(slotRegistration.options.key, 'dsh-browser-bridge');
   assert.equal(typeof slotRegistration.component, 'function');
   assert.equal(typeof slotRegistration.component({ view: 'summary' }), 'string');
 
